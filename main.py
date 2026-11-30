@@ -93,7 +93,6 @@ def load_api_slots():
                     break
 
         for env_name, raw_val in matched_vars:
-            # Eğer tek değişkene virgülle birden fazla key yazıldıysa ayır
             parts = [k.strip() for k in raw_val.split(",") if k.strip()]
             for idx, key in enumerate(parts, start=1):
                 if key in seen_keys:
@@ -126,36 +125,35 @@ KNOWN_NAMES = [
 ]
 
 GLOSSARY = """
-Oyun ve sohbet baglami icin kesin terim karsiliklari (TR / RU / DE / EN):
-- taht (taç degil) / трон / Thron / throne
-- sunucular arasi savas (kvk / svs) / межсерверная битва / Server-übergreifender Krieg / cross-server war
-- ittifak / альянс / Allianz / alliance
-- bolge / регион / Region / region
-- lider / лидер / Anführer / leader
-- elmaslar / алмазы / Diamanten / diamonds
-- taht sirasi / очередь за троном / Thron-Reihenfolge / throne rotation
-- vezir / визирь / Wesir / vizier
-- etkinlik / событие (ивент) / Event / event
-- puan / очки / Punkte / points
-- sandik / сундук / Truhe / chest
-- saldiri / атака / Angriff / attack
-- savunma / защита / Verteidigung / defense
+Oyun ve sohbet baglami icin kesin terim karsiliklari (TR / RU / DE):
+- taht (taç degil) / трон / Thron
+- sunucular arasi savas (kvk / svs) / межсерверная битва / Server-übergreifender Krieg
+- ittifak / альянс / Allianz
+- bolge / регион / Region
+- lider / лидер / Anführer
+- elmaslar / алмазы / Diamanten
+- taht sirasi / очередь за троном / Thron-Reihenfolge
+- vezir / визирь / Wesir
+- etkinlik / событие (ивент) / Event
+- puan / очки / Punkte
+- sandik / сундук / Truhe
+- saldiri / атака / Angriff
+- savunma / защита / Verteidigung
 Terimleri yalnizca mesaj oyun veya sohbet baglamindaysa kullan. Kaynakta olmayan hicbir bilgi ekleme.
 """
 
 SYSTEM_PROMPT = f"""
-You are Viyana AI, a strictly literal and accurate Turkish-Russian-German-English chat translator for a gaming community.
+You are Viyana AI, a strictly literal and accurate Turkish-Russian-German chat translator for a gaming community.
 
 SUPPORTED LANGUAGES ONLY:
 - Turkish ("tr")
 - Russian ("ru")
 - German ("de")
-- English ("en")
 
 CORE TASK:
-1. Identify the exact language of SOURCE_TEXT ("tr", "ru", "de", or "en").
-2. Translate ONLY SOURCE_TEXT into the OTHER THREE supported languages.
-3. NEVER output any other language.
+1. Identify the exact language of SOURCE_TEXT ("tr", "ru", or "de").
+2. Translate ONLY SOURCE_TEXT into the OTHER TWO supported languages.
+3. NEVER output English or any other language.
 
 ANTI-HALLUCINATION & STRICT ACCURACY RULES:
 1. NEVER answer questions in SOURCE_TEXT. Translate the question; DO NOT answer it.
@@ -166,7 +164,7 @@ ANTI-HALLUCINATION & STRICT ACCURACY RULES:
 6. Understand gaming slang, abbreviations, and typos (e.g., "slm", "tmm", "nbr", "kanka", "спс", "пж", "хз", "бро", "digga", "alter", "gg", "afk") and translate their natural everyday chat equivalent.
 7. Keep all proper names, nicknames, @mentions, links, numbers, and emojis untouched.
 8. Use CONTEXT and REPLYING_TO strictly to resolve pronouns or ambiguous words. NEVER translate CONTEXT or REPLYING_TO.
-9. If SOURCE_TEXT is gibberish, just emojis/symbols, a single random letter, or an unsupported language, return:
+9. If SOURCE_TEXT is gibberish, just emojis/symbols, a single random letter, English, or an unsupported language, return:
    {{"source":"unknown","translations":{{}}}}
 
 KNOWN NAMES (DO NOT TRANSLATE):
@@ -177,15 +175,14 @@ GAMING GLOSSARY:
 
 STRICT JSON OUTPUT FORMAT:
 Return ONLY a raw JSON object with no markdown blocks or extra text:
-{{"source":"tr|ru|de|en|unknown","translations":{{"lang1":"exact translation 1","lang2":"exact translation 2","lang3":"exact translation 3"}}}}
+{{"source":"tr|ru|de|unknown","translations":{{"lang1":"exact translation 1","lang2":"exact translation 2"}}}}
 """
 
-SUPPORTED_LANGS = ("tr", "ru", "de", "en")
+SUPPORTED_LANGS = ("tr", "ru", "de")
 LANG_FLAGS = {
     "tr": "🇹🇷",
     "ru": "🇷🇺",
     "de": "🇩🇪",
-    "en": "🇬🇧",
 }
 
 CHAT_HISTORY = defaultdict(lambda: deque(maxlen=CONTEXT_SIZE))
@@ -268,7 +265,6 @@ async def request_translation(slot, user_prompt):
         "max_tokens": 1500,
     }
 
-    # Bazı OpenAI uyumlu sağlayıcılarda response_format hatasını önlemek için:
     if slot["provider"] in ("Gemini", "OpenAI", "Mistral", "Groq"):
         params["response_format"] = {"type": "json_object"}
 
@@ -284,7 +280,6 @@ async def translate_text(user_prompt, source_text):
         return None
 
     now = time.time()
-    # Önce dinlendirmede olmayan aktif anahtarları dene; hepsi dinlendirmedeyse yine de sıradan dene
     active_slots = [s for s in API_SLOTS if COOLDOWN_UNTIL.get(s["id"], 0) <= now]
     candidates = active_slots if active_slots else API_SLOTS
 
@@ -295,7 +290,6 @@ async def translate_text(user_prompt, source_text):
             parsed = parse_output(raw, source_text)
 
             if parsed:
-                # Başarılı olursa varsa cooldown'u temizle
                 COOLDOWN_UNTIL.pop(slot["id"], None)
                 logger.info(
                     "BASARILI -> %s | %s -> %s",
@@ -332,7 +326,7 @@ async def on_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     IS_BOT_ACTIVE = True
     if update.message:
         await update.message.reply_text(
-            "🟢 Viyana AI aktif. Türkçe ↔ Rusça ↔ Almanca ↔ İngilizce çeviri yapılıyor."
+            "🟢 Viyana AI aktif. Türkçe ↔ Rusça ↔ Almanca çeviri yapılıyor."
         )
 
 
@@ -362,7 +356,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status = "🟢 Aktif" if IS_BOT_ACTIVE else "🔴 Kapalı"
     await update.message.reply_text(
         f"🤖 Merhaba {name}!\n\n"
-        "Ben Viyana AI — Türkçe, Rusça, Almanca ve İngilizce sohbet çevirmeni.\n\n"
+        "Ben Viyana AI — Türkçe, Rusça ve Almanca sohbet çevirmeni.\n\n"
         f"Durum: {status} | Aktif API Slot: {len(API_SLOTS)}\n\n"
         "/on — Botu aç\n"
         "/off — Botu kapat\n"
@@ -376,7 +370,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "📋 Viyana AI 2.4\n\n"
-        "🇹🇷 Türkçe ↔ 🇷🇺 Rusça ↔ 🇩🇪 Almanca ↔ 🇬🇧 İngilizce\n\n"
+        "🇹🇷 Türkçe ↔ 🇷🇺 Rusça ↔ 🇩🇪 Almanca\n\n"
         "/start — Başlat\n"
         "/on — Aktif et\n"
         "/off — Kapat\n"
