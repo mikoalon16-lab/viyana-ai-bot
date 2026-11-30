@@ -32,28 +32,28 @@ logger = logging.getLogger("viyana_ai")
 # Sağlayıcı şablonları (Sırayla denenir)
 PROVIDER_CONFIGS = [
     {
-        "name": "Cerebras",
-        "env_prefixes": ["CEREBRAS_API_KEY"],
-        "base_url": "https://api.cerebras.ai/v1",
-        "model": "llama3.1-8b",
-    },
-    {
-        "name": "NVIDIA",
-        "env_prefixes": ["NVIDIA_API_KEY"],
-        "base_url": "https://integrate.api.nvidia.com/v1",
-        "model": "meta/llama-3.1-70b-instruct",
-    },
-    {
         "name": "Gemini",
         "env_prefixes": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "model": "gemini-2.0-flash",
+        "model": "gemini-3.5-flash-lite",
     },
     {
         "name": "Groq",
         "env_prefixes": ["GROQ_API_KEY"],
         "base_url": "https://api.groq.com/openai/v1",
-        "model": "llama-3.1-8b-instant",
+        "model": "openai/gpt-oss-20b",
+    },
+    {
+        "name": "Cerebras",
+        "env_prefixes": ["CEREBRAS_API_KEY"],
+        "base_url": "https://api.cerebras.ai/v1",
+        "model": "gpt-oss-120b",
+    },
+    {
+        "name": "NVIDIA",
+        "env_prefixes": ["NVIDIA_API_KEY"],
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "model": "minimaxai/minimax-m3.1-flash",
     },
     {
         "name": "OpenAI",
@@ -71,7 +71,7 @@ PROVIDER_CONFIGS = [
         "name": "OpenRouter",
         "env_prefixes": ["OPENROUTER_API_KEY"],
         "base_url": "https://openrouter.ai/api/v1",
-        "model": "google/gemini-2.0-flash-001",
+        "model": "google/gemini-3.5-flash-lite",
     },
     {
         "name": "DeepSeek",
@@ -380,7 +380,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
     await update.message.reply_text(
-        "📋 Viyana AI 2.5\n\n"
+        "📋 Viyana AI 2.6\n\n"
         "🇹🇷 Türkçe ↔ 🇷🇺 Rusça ↔ 🇩🇪 Almanca\n\n"
         "/start — Başlat\n"
         "/on — Aktif et\n"
@@ -454,7 +454,7 @@ def main():
         logger.error("TELEGRAM_BOT_TOKEN bulunamadi! Render Environment ayarini kontrol et.")
         return
 
-    logger.info("Viyana AI 2.5 baslatiliyor... Bulunan API anahtari sayisi: %d", len(API_SLOTS))
+    logger.info("Viyana AI 2.6 baslatiliyor... Bulunan API anahtari sayisi: %d", len(API_SLOTS))
     for slot in API_SLOTS:
         logger.info(" -> Yuklenen API: %s", slot["label"])
 
