@@ -1,6 +1,8 @@
 import os
+import re
 import time
 import json
+import sqlite3
 import logging
 from collections import defaultdict, deque
 
@@ -12,6 +14,7 @@ from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
     MessageHandler,
+    ChatMemberHandler,
     ContextTypes,
     filters,
 )
@@ -19,9 +22,11 @@ from telegram.ext import (
 load_dotenv()
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+BOT_GROUP_PASSWORD = (os.getenv("BOT_GROUP_PASSWORD") or "harun1995").strip()
+DB_PATH = os.getenv("BOT_DB_PATH", "viyana_bot.db")
+
 MAX_MESSAGE_LENGTH = 2000
 CONTEXT_SIZE = 2
-IS_BOT_ACTIVE = True
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -29,7 +34,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("viyana_ai")
 
-# OpenAI birinci sıradadır ki, gecikmə olmasın; digərləri yalnız ehtiyat kimi qalır
 PROVIDER_CONFIGS = [
     {
         "name": "OpenAI",
@@ -83,6 +87,78 @@ PROVIDER_CONFIGS = [
 
 COOLDOWN_UNTIL = {}
 COOLDOWN_SECONDS = 600
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS chat_states (
+            chat_id INTEGER PRIMARY KEY,
+            chat_title TEXT,
+            authorized INTEGER DEFAULT 0,
+            bot_enabled INTEGER DEFAULT 0,
+            awaiting_password INTEGER DEFAULT 0,
+            updated_at REAL
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def get_chat_state(chat_id: int) -> dict:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT authorized, bot_enabled, awaiting_password FROM chat_states WHERE chat_id = ?",
+        (chat_id,),
+    )
+    row = cur.fetchone()
+    conn.close()
+    if not row:
+        return {
+            "authorized": False,
+            "bot_enabled": False,
+            "awaiting_password": True,
+        }
+    return {
+        "authorized": bool(row[0]),
+        "bot_enabled": bool(row[1]),
+        "awaiting_password": bool(row[2]),
+    }
+
+
+def save_chat_state(
+    chat_id: int,
+    chat_title: str = "",
+    authorized: bool = False,
+    bot_enabled: bool = False,
+    awaiting_password: bool = False,
+):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO chat_states (chat_id, chat_title, authorized, bot_enabled, awaiting_password, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chat_id) DO UPDATE SET
+            chat_title = COALESCE(NULLIF(excluded.chat_title, ''), chat_states.chat_title),
+            authorized = excluded.authorized,
+            bot_enabled = excluded.bot_enabled,
+            awaiting_password = excluded.awaiting_password,
+            updated_at = excluded.updated_at
+        """,
+        (
+            chat_id,
+            chat_title,
+            1 if authorized else 0,
+            1 if bot_enabled else 0,
+            1 if awaiting_password else 0,
+            time.time(),
+        ),
+    )
+    conn.commit()
+    conn.close()
 
 
 def load_api_slots():
@@ -150,29 +226,32 @@ Yalnizca oyun/sohbet baglaminda kullan. Kaynakta olmayan hicbir sey ekleme.
 """
 
 SYSTEM_PROMPT = f"""
-You are Viyana AI, a strictly literal, concise Turkish-Russian-German chat translator.
+You are Viyana AI, an intelligent, strictly literal Turkish-Russian-German chat translator.
 
-SUPPORTED LANGUAGES:
+SUPPORTED TARGET LANGUAGES:
 - Turkish ("tr")
 - Russian ("ru")
 - German ("de")
 
-RULES:
-1. Detect SOURCE_TEXT language ("tr", "ru", or "de").
-2. Translate ONLY SOURCE_TEXT into the OTHER TWO languages. Never output English.
-3. NEVER answer questions, complete unfinished sentences, or add explanations/notes/greetings.
-4. NEVER drop negations ("not", "değil", "не", "нет", "nicht", "kein"), numbers, times, or conditions.
-5. Keep slang/typos natural (e.g., "slm", "tmm", "nbr", "kanka", "спс", "пж", "хз", "бро", "digga", "gg", "afk").
-6. Keep names, @mentions, links, numbers, and emojis unchanged.
-7. Use CONTEXT/REPLYING_TO only for pronoun/context clarity; NEVER translate them.
-8. If SOURCE_TEXT is gibberish, emojis only, single letter, English, or unsupported language, return:
+SMART DETECTION & TYPO RECOVERY:
+1. Users often type Turkish using an English keyboard (e.g. writing "i" instead of "ü", "c" instead of "ç", "s" instead of "ş", "g" instead of "ğ", "o" instead of "ö") or make keyboard typos/missing letters (e.g. "selm" -> "selam", "nbr", "tmm", "iyimisn" -> "iyisin").
+2. Users may mix occasional English phrases inside a chat message (e.g. "Salam, necəsən? İyimisən? I am fine."). Infer the primary intent/language of the message ("tr", "ru", or "de") and translate ONLY into the OTHER TWO languages ("tr", "ru", "de").
+3. Understand gaming slang, abbreviations, and keyboard slips naturally without inventing extra meaning.
+
+STRICT ANTI-HALLUCINATION RULES:
+1. Translate ONLY what is written; NEVER add extra words, explanations, greetings, notes, emojis, or continuations.
+2. NEVER answer questions in SOURCE_TEXT; translate the question itself.
+3. NEVER drop negations ("not", "değil", "не", "нет", "nicht", "kein"), numbers, times, or conditions.
+4. Keep proper names, @mentions, links, and numbers intact.
+5. Use CONTEXT/REPLYING_TO only for pronoun/typo disambiguation; NEVER translate them.
+6. ONLY if SOURCE_TEXT has zero letters/words (only symbols/emojis), return:
    {{"source":"unknown","translations":{{}}}}
 
 DO NOT TRANSLATE NAMES: {", ".join(KNOWN_NAMES)}
 GLOSSARY: {GLOSSARY}
 
 Return ONLY raw JSON:
-{{"source":"tr|ru|de|unknown","translations":{{"lang1":"exact text","lang2":"exact text"}}}}
+{{"source":"tr|ru|de|unknown","translations":{{"lang1":"exact translation","lang2":"exact translation"}}}}
 """
 
 SUPPORTED_LANGS = ("tr", "ru", "de")
@@ -183,6 +262,7 @@ LANG_FLAGS = {
 }
 
 CHAT_HISTORY = defaultdict(lambda: deque(maxlen=CONTEXT_SIZE))
+LOCK_NOTICE_SENT = {}
 
 
 def build_user_prompt(chat_id, sender, source_text, reply_text=None):
@@ -229,8 +309,8 @@ def parse_output(content, source_text):
             return None
 
         cleaned = text.strip()
-        if len(cleaned) > max(src_len * 3, 120):
-            logger.warning("Uydurma/uzun ceviri engellendi (%s): %s", lang, cleaned[:80])
+        if len(source_text.strip()) > 15 and len(cleaned) > max(src_len * 3, 180):
+            logger.warning("Uzun/uydurma ceviri engellendi (%s): %s", lang, cleaned[:80])
             return None
 
         translations[lang] = cleaned
@@ -305,29 +385,74 @@ async def translate_text(user_prompt, source_text):
     return None
 
 
+async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    member_update = update.my_chat_member
+    if not member_update:
+        return
+
+    new_status = member_update.new_chat_member.status
+    if new_status in ("member", "administrator"):
+        chat = member_update.chat
+        save_chat_state(
+            chat_id=chat.id,
+            chat_title=chat.title or "",
+            authorized=False,
+            bot_enabled=False,
+            awaiting_password=True,
+        )
+        await context.bot.send_message(
+            chat_id=chat.id,
+            text="🔒 Botu aktif etmek için şifrəni yazın.",
+        )
+
+
 async def on_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global IS_BOT_ACTIVE
-    IS_BOT_ACTIVE = True
-    if update.message:
-        await update.message.reply_text("🟢 Viyana AI aktif.")
+    if not update.message:
+        return
+    chat = update.effective_chat
+    state = get_chat_state(chat.id)
+    save_chat_state(
+        chat_id=chat.id,
+        chat_title=chat.title or "",
+        authorized=state["authorized"],
+        bot_enabled=False,
+        awaiting_password=True,
+    )
+    await update.message.reply_text("🔒 Botu açmaq üçün şifrəni yazın.")
 
 
 async def off_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global IS_BOT_ACTIVE
-    IS_BOT_ACTIVE = False
-    if update.message:
-        await update.message.reply_text("🔴 Viyana AI durduruldu.")
+    if not update.message:
+        return
+    chat = update.effective_chat
+    state = get_chat_state(chat.id)
+    save_chat_state(
+        chat_id=chat.id,
+        chat_title=chat.title or "",
+        authorized=state["authorized"],
+        bot_enabled=False,
+        awaiting_password=False,
+    )
+    await update.message.reply_text("🔴 Bot söndürüldü.")
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
     now = time.time()
-    lines = [f"📊 API Sayısı: {len(API_SLOTS)}"]
+    state = get_chat_state(update.effective_chat.id)
+    if state["bot_enabled"] and state["authorized"]:
+        mode_text = "🟢 Aktiv (bot on)"
+    elif state["awaiting_password"]:
+        mode_text = "🔒 Şifrə gözlənilir"
+    else:
+        mode_text = "🔴 Bağlı (bot off)"
+
+    lines = [f"📊 Slot: {len(API_SLOTS)} | Durum: {mode_text}"]
     for s in API_SLOTS:
         wait = int(COOLDOWN_UNTIL.get(s["id"], 0) - now)
-        state = f"⏳ ({wait}s)" if wait > 0 else "✅ Hazır"
-        lines.append(f"• {s['label']} [{s['model']}] -> {state}")
+        slot_state = f"⏳ ({wait}s)" if wait > 0 else "✅ Hazır"
+        lines.append(f"• {s['label']} [{s['model']}] -> {slot_state}")
     await update.message.reply_text("\n".join(lines))
 
 
@@ -335,18 +460,19 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
     name = update.effective_user.first_name if update.effective_user else ""
-    status = "🟢 Aktif" if IS_BOT_ACTIVE else "🔴 Kapalı"
+    state = get_chat_state(update.effective_chat.id)
+    active = state["bot_enabled"] and state["authorized"]
     await update.message.reply_text(
         f"🤖 Merhaba {name}!\n"
-        f"Durum: {status} | Slot: {len(API_SLOTS)}\n"
-        "/on — Aç | /off — Kapat | /status — Durum"
+        f"Durum: {'🟢 Aktif' if active else '🔴 Kapalı'}\n"
+        "Əmrlər: bot on / bot off / /status"
     )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
-    await update.message.reply_text("🇹🇷 TR ↔ 🇷🇺 RU ↔ 🇩🇪 DE\n/on /off /status")
+    await update.message.reply_text("🇹🇷 TR ↔ 🇷🇺 RU ↔ 🇩🇪 DE\nbot on | bot off | /status")
 
 
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -354,14 +480,70 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg or not msg.text:
         return
 
-    if not IS_BOT_ACTIVE:
-        return
-
     if msg.from_user and msg.from_user.is_bot:
         return
 
     source_text = msg.text.strip()
-    if not source_text or source_text.startswith("/") or len(source_text) < 2:
+    if not source_text or source_text.startswith("/"):
+        return
+
+    chat_id = msg.chat_id
+    chat_title = msg.chat.title or ""
+    normalized_cmd = re.sub(r"\s+", " ", source_text.lower()).strip()
+
+    # "bot off" əmri
+    if normalized_cmd == "bot off":
+        state = get_chat_state(chat_id)
+        save_chat_state(
+            chat_id=chat_id,
+            chat_title=chat_title,
+            authorized=state["authorized"],
+            bot_enabled=False,
+            awaiting_password=False,
+        )
+        await msg.reply_text("🔴 Bot söndürüldü.")
+        return
+
+    # "bot on" əmri -> şifrə istəyir
+    if normalized_cmd == "bot on":
+        state = get_chat_state(chat_id)
+        save_chat_state(
+            chat_id=chat_id,
+            chat_title=chat_title,
+            authorized=state["authorized"],
+            bot_enabled=False,
+            awaiting_password=True,
+        )
+        await msg.reply_text("🔒 Botu aktiv etmək üçün şifrəni yazın.")
+        return
+
+    state = get_chat_state(chat_id)
+
+    # Şifrə gözlənilən və ya icazəsiz qrup halı
+    if state["awaiting_password"] or not state["authorized"] or not state["bot_enabled"]:
+        if source_text == BOT_GROUP_PASSWORD:
+            save_chat_state(
+                chat_id=chat_id,
+                chat_title=chat_title,
+                authorized=True,
+                bot_enabled=True,
+                awaiting_password=False,
+            )
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="🔓 Şifrə doğrudur! Bot aktiv edildi.",
+            )
+            return
+
+        if state["awaiting_password"] or not state["authorized"]:
+            now = time.time()
+            if now - LOCK_NOTICE_SENT.get(chat_id, 0) > 30:
+                LOCK_NOTICE_SENT[chat_id] = now
+                await msg.reply_text("🔒 Şifrə səhvdir və ya daxil edilməyib. Aktiv etmək üçün şifrəni yazın.")
         return
 
     if not any(ch.isalpha() for ch in source_text):
@@ -371,7 +553,6 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(f"⚠️ Mesaj çok uzun (max {MAX_MESSAGE_LENGTH} simvol).")
         return
 
-    chat_id = msg.chat_id
     sender = msg.from_user.first_name if msg.from_user else "unknown"
 
     reply_text = None
@@ -412,9 +593,11 @@ def main():
         logger.error("TELEGRAM_BOT_TOKEN tapilmadi!")
         return
 
+    init_db()
     logger.info("Viyana AI baslayir... Slot sayi: %d", len(API_SLOTS))
     application = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
 
+    application.add_handler(ChatMemberHandler(on_bot_added, ChatMemberHandler.MY_CHAT_MEMBER))
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("on", on_command))
     application.add_handler(CommandHandler("off", off_command))
