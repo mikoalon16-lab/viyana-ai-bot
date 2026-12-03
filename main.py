@@ -19,8 +19,8 @@ from telegram.ext import (
 load_dotenv()
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-MAX_MESSAGE_LENGTH = 4000
-CONTEXT_SIZE = 6
+MAX_MESSAGE_LENGTH = 2000
+CONTEXT_SIZE = 2
 IS_BOT_ACTIVE = True
 
 logging.basicConfig(
@@ -29,8 +29,14 @@ logging.basicConfig(
 )
 logger = logging.getLogger("viyana_ai")
 
-# Sağlayıcı şablonları (Sırayla denenir)
+# OpenAI birinci sıradadır ki, gecikmə olmasın; digərləri yalnız ehtiyat kimi qalır
 PROVIDER_CONFIGS = [
+    {
+        "name": "OpenAI",
+        "env_prefixes": ["OPENAI_API_KEY"],
+        "base_url": None,
+        "model": "gpt-4o-mini",
+    },
     {
         "name": "Gemini",
         "env_prefixes": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
@@ -56,12 +62,6 @@ PROVIDER_CONFIGS = [
         "model": "minimaxai/minimax-m3.1-flash",
     },
     {
-        "name": "OpenAI",
-        "env_prefixes": ["OPENAI_API_KEY"],
-        "base_url": None,
-        "model": "gpt-4o-mini",
-    },
-    {
         "name": "Mistral",
         "env_prefixes": ["MISTRAL_API_KEY"],
         "base_url": "https://api.mistral.ai/v1",
@@ -81,15 +81,11 @@ PROVIDER_CONFIGS = [
     },
 ]
 
-# Kota/token biten anahtarları geçici olarak (600 sn) dinlendirmek için
 COOLDOWN_UNTIL = {}
 COOLDOWN_SECONDS = 600
 
 
 def load_api_slots():
-    """
-    Render Dashboard'daki tüm anahtarları otomatik toplar.
-    """
     slots = []
     seen_keys = set()
 
@@ -150,43 +146,33 @@ Oyun ve sohbet baglami icin kesin terim karsiliklari (TR / RU / DE):
 - sandik / сундук / Truhe
 - saldiri / атака / Angriff
 - savunma / защита / Verteidigung
-Terimleri yalnizca mesaj oyun veya sohbet baglamindaysa kullan. Kaynakta olmayan hicbir bilgi ekleme.
+Yalnizca oyun/sohbet baglaminda kullan. Kaynakta olmayan hicbir sey ekleme.
 """
 
 SYSTEM_PROMPT = f"""
-You are Viyana AI, a strictly literal and accurate Turkish-Russian-German chat translator for a gaming community.
+You are Viyana AI, a strictly literal, concise Turkish-Russian-German chat translator.
 
-SUPPORTED LANGUAGES ONLY:
+SUPPORTED LANGUAGES:
 - Turkish ("tr")
 - Russian ("ru")
 - German ("de")
 
-CORE TASK:
-1. Identify the exact language of SOURCE_TEXT ("tr", "ru", or "de").
-2. Translate ONLY SOURCE_TEXT into the OTHER TWO supported languages.
-3. NEVER output English or any other language.
-
-ANTI-HALLUCINATION & STRICT ACCURACY RULES:
-1. NEVER answer questions in SOURCE_TEXT. Translate the question; DO NOT answer it.
-2. NEVER continue or complete an unfinished sentence. Translate only what is written.
-3. NEVER add explanations, parentheses, notes, greetings, apologies, or extra words.
-4. NEVER omit negations ("not", "değil", "не", "нет", "nicht", "kein"), numbers, times, conditions, or uncertainty.
-5. Preserve exact subject-object relationships.
-6. Understand gaming slang, abbreviations, and typos (e.g., "slm", "tmm", "nbr", "kanka", "спс", "пж", "хз", "бро", "digga", "alter", "gg", "afk") and translate their natural everyday chat equivalent.
-7. Keep all proper names, nicknames, @mentions, links, numbers, and emojis untouched.
-8. Use CONTEXT and REPLYING_TO strictly to resolve pronouns or ambiguous words. NEVER translate CONTEXT or REPLYING_TO.
-9. If SOURCE_TEXT is gibberish, just emojis/symbols, a single random letter, English, or an unsupported language, return:
+RULES:
+1. Detect SOURCE_TEXT language ("tr", "ru", or "de").
+2. Translate ONLY SOURCE_TEXT into the OTHER TWO languages. Never output English.
+3. NEVER answer questions, complete unfinished sentences, or add explanations/notes/greetings.
+4. NEVER drop negations ("not", "değil", "не", "нет", "nicht", "kein"), numbers, times, or conditions.
+5. Keep slang/typos natural (e.g., "slm", "tmm", "nbr", "kanka", "спс", "пж", "хз", "бро", "digga", "gg", "afk").
+6. Keep names, @mentions, links, numbers, and emojis unchanged.
+7. Use CONTEXT/REPLYING_TO only for pronoun/context clarity; NEVER translate them.
+8. If SOURCE_TEXT is gibberish, emojis only, single letter, English, or unsupported language, return:
    {{"source":"unknown","translations":{{}}}}
 
-KNOWN NAMES (DO NOT TRANSLATE):
-{", ".join(KNOWN_NAMES)}
+DO NOT TRANSLATE NAMES: {", ".join(KNOWN_NAMES)}
+GLOSSARY: {GLOSSARY}
 
-GAMING GLOSSARY:
-{GLOSSARY}
-
-STRICT JSON OUTPUT FORMAT:
-Return ONLY a raw JSON object with no markdown blocks or extra text:
-{{"source":"tr|ru|de|unknown","translations":{{"lang1":"exact translation 1","lang2":"exact translation 2"}}}}
+Return ONLY raw JSON:
+{{"source":"tr|ru|de|unknown","translations":{{"lang1":"exact text","lang2":"exact text"}}}}
 """
 
 SUPPORTED_LANGS = ("tr", "ru", "de")
@@ -200,15 +186,14 @@ CHAT_HISTORY = defaultdict(lambda: deque(maxlen=CONTEXT_SIZE))
 
 
 def build_user_prompt(chat_id, sender, source_text, reply_text=None):
-    history = "\n".join(CHAT_HISTORY[chat_id]) or "(no previous context)"
-    return (
-        "CONTEXT (reference only; DO NOT translate):\n"
-        f"{history}\n\n"
-        f"REPLYING_TO (reference only; DO NOT translate):\n{reply_text or '(none)'}\n\n"
-        f"SENDER: {sender}\n\n"
-        "SOURCE_TEXT (translate ONLY this text accurately):\n"
-        f"{source_text}"
-    )
+    history = "\n".join(CHAT_HISTORY[chat_id]) or "-"
+    parts = [f"SOURCE_TEXT:\n{source_text}"]
+    if reply_text:
+        parts.append(f"REPLYING_TO (no translate):\n{reply_text}")
+    if history != "-":
+        parts.append(f"CONTEXT (no translate):\n{history}")
+    parts.append(f"SENDER: {sender}")
+    return "\n\n".join(parts)
 
 
 def parse_output(content, source_text):
@@ -244,7 +229,7 @@ def parse_output(content, source_text):
             return None
 
         cleaned = text.strip()
-        if len(cleaned) > max(src_len * 4, 140):
+        if len(cleaned) > max(src_len * 3, 120):
             logger.warning("Uydurma/uzun ceviri engellendi (%s): %s", lang, cleaned[:80])
             return None
 
@@ -259,7 +244,7 @@ def parse_output(content, source_text):
 async def request_translation(slot, user_prompt):
     client_kwargs = {
         "api_key": slot["api_key"],
-        "timeout": 20,
+        "timeout": 12,
         "max_retries": 0,
     }
     if slot["base_url"]:
@@ -272,8 +257,8 @@ async def request_translation(slot, user_prompt):
             {"role": "user", "content": user_prompt},
         ],
         "temperature": 0.0,
-        "top_p": 0.1,
-        "max_tokens": 1500,
+        "top_p": 0.0,
+        "max_tokens": 350,
     }
 
     if slot["provider"] in ("Gemini", "OpenAI", "Mistral", "Groq", "Cerebras"):
@@ -287,7 +272,7 @@ async def request_translation(slot, user_prompt):
 
 async def translate_text(user_prompt, source_text):
     if not API_SLOTS:
-        logger.error("HICBIR API ANAHTARI BULUNAMADI! Render Environment Variables kontrol et.")
+        logger.error("HICBIR API ANAHTARI BULUNAMADI!")
         return None
 
     now = time.time()
@@ -296,18 +281,11 @@ async def translate_text(user_prompt, source_text):
 
     for slot in candidates:
         try:
-            logger.info("Deneniyor -> %s | Model: %s", slot["label"], slot["model"])
             raw = await request_translation(slot, user_prompt)
             parsed = parse_output(raw, source_text)
 
             if parsed:
                 COOLDOWN_UNTIL.pop(slot["id"], None)
-                logger.info(
-                    "BASARILI -> %s | %s -> %s",
-                    slot["label"],
-                    parsed["source"],
-                    ",".join(parsed["translations"].keys()),
-                )
                 return parsed
 
             logger.warning("%s gecerli JSON dondurmedi, siradakine geciliyor...", slot["label"])
@@ -320,15 +298,10 @@ async def translate_text(user_prompt, source_text):
             )
             if is_quota_or_auth:
                 COOLDOWN_UNTIL[slot["id"]] = time.time() + COOLDOWN_SECONDS
-                logger.warning(
-                    "TOKEN/KOTA DOLU VEYA GECERSIZ (%s) -> 10 dk pasife alindi, siradakine geciliyor! Detay: %s",
-                    slot["label"],
-                    error,
-                )
+                logger.warning("KOTA/ANAHTAR HATASI (%s): %s", slot["label"], error)
             else:
-                logger.warning("Baglanti/API hatasi (%s) -> siradakine geciliyor: %s", slot["label"], error)
+                logger.warning("Baglanti/API hatasi (%s): %s", slot["label"], error)
 
-    logger.error("TUM API ANAHTARLARI DENENDI AMA CEVIRI ALINAMADI!")
     return None
 
 
@@ -336,9 +309,7 @@ async def on_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global IS_BOT_ACTIVE
     IS_BOT_ACTIVE = True
     if update.message:
-        await update.message.reply_text(
-            "🟢 Viyana AI aktif. Türkçe ↔ Rusça ↔ Almanca çeviri yapılıyor."
-        )
+        await update.message.reply_text("🟢 Viyana AI aktif.")
 
 
 async def off_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -352,11 +323,11 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
     now = time.time()
-    lines = [f"📊 Yüklü API Sayısı: {len(API_SLOTS)}"]
+    lines = [f"📊 API Sayısı: {len(API_SLOTS)}"]
     for s in API_SLOTS:
         wait = int(COOLDOWN_UNTIL.get(s["id"], 0) - now)
-        state = f"⏳ Dinlenmede ({wait}s)" if wait > 0 else "✅ Hazır"
-        lines.append(f"• {s['label']} -> {state}")
+        state = f"⏳ ({wait}s)" if wait > 0 else "✅ Hazır"
+        lines.append(f"• {s['label']} [{s['model']}] -> {state}")
     await update.message.reply_text("\n".join(lines))
 
 
@@ -366,35 +337,22 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     name = update.effective_user.first_name if update.effective_user else ""
     status = "🟢 Aktif" if IS_BOT_ACTIVE else "🔴 Kapalı"
     await update.message.reply_text(
-        f"🤖 Merhaba {name}!\n\n"
-        "Ben Viyana AI — Türkçe, Rusça ve Almanca sohbet çevirmeni.\n\n"
-        f"Durum: {status} | Aktif API Slot: {len(API_SLOTS)}\n\n"
-        "/on — Botu aç\n"
-        "/off — Botu kapat\n"
-        "/status — API durumlarını gör\n"
-        "/help — Yardım"
+        f"🤖 Merhaba {name}!\n"
+        f"Durum: {status} | Slot: {len(API_SLOTS)}\n"
+        "/on — Aç | /off — Kapat | /status — Durum"
     )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
-    await update.message.reply_text(
-        "📋 Viyana AI 2.6\n\n"
-        "🇹🇷 Türkçe ↔ 🇷🇺 Rusça ↔ 🇩🇪 Almanca\n\n"
-        "/start — Başlat\n"
-        "/on — Aktif et\n"
-        "/off — Kapat\n"
-        "/status — API anahtarlarını kontrol et"
-    )
+    await update.message.reply_text("🇹🇷 TR ↔ 🇷🇺 RU ↔ 🇩🇪 DE\n/on /off /status")
 
 
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg or not msg.text:
         return
-
-    logger.info("Mesaj alindi [chat=%s]: %s", msg.chat_id, msg.text[:40])
 
     if not IS_BOT_ACTIVE:
         return
@@ -410,7 +368,7 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if len(source_text) > MAX_MESSAGE_LENGTH:
-        await msg.reply_text(f"⚠️ Mesaj çok uzun. Maksimum {MAX_MESSAGE_LENGTH} karakter.")
+        await msg.reply_text(f"⚠️ Mesaj çok uzun (max {MAX_MESSAGE_LENGTH} simvol).")
         return
 
     chat_id = msg.chat_id
@@ -418,7 +376,7 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     reply_text = None
     if msg.reply_to_message and msg.reply_to_message.text:
-        reply_text = msg.reply_to_message.text.strip()[:500]
+        reply_text = msg.reply_to_message.text.strip()[:250]
 
     user_prompt = build_user_prompt(
         chat_id=chat_id,
@@ -428,7 +386,7 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     result = await translate_text(user_prompt, source_text)
-    CHAT_HISTORY[chat_id].append(f"{sender}: {source_text[:500]}")
+    CHAT_HISTORY[chat_id].append(f"{sender}: {source_text[:250]}")
 
     if not result:
         return
@@ -442,22 +400,19 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await msg.reply_text(output)
     except Exception as error:
-        logger.error("Telegram'a ceviri gonderilemedi: %s", error)
+        logger.error("Telegram gonderim xetasi: %s", error)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    logger.error("Telegram hatasi: %s", context.error, exc_info=context.error)
+    logger.error("Telegram xetasi: %s", context.error)
 
 
 def main():
     if not TELEGRAM_BOT_TOKEN:
-        logger.error("TELEGRAM_BOT_TOKEN bulunamadi! Render Environment ayarini kontrol et.")
+        logger.error("TELEGRAM_BOT_TOKEN tapilmadi!")
         return
 
-    logger.info("Viyana AI 2.6 baslatiliyor... Bulunan API anahtari sayisi: %d", len(API_SLOTS))
-    for slot in API_SLOTS:
-        logger.info(" -> Yuklenen API: %s", slot["label"])
-
+    logger.info("Viyana AI baslayir... Slot sayi: %d", len(API_SLOTS))
     application = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
 
     application.add_handler(CommandHandler("start", start_command))
@@ -465,9 +420,7 @@ def main():
     application.add_handler(CommandHandler("off", off_command))
     application.add_handler(CommandHandler("status", status_command))
     application.add_handler(CommandHandler("help", help_command))
-    application.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_messages)
-    )
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_messages))
     application.add_error_handler(error_handler)
 
     application.run_polling(drop_pending_updates=True)
