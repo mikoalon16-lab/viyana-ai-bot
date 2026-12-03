@@ -2,8 +2,11 @@ import os
 import re
 import time
 import json
+import asyncio
 import sqlite3
 import logging
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from collections import defaultdict, deque
 
 from dotenv import load_dotenv
@@ -24,6 +27,7 @@ load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 BOT_GROUP_PASSWORD = (os.getenv("BOT_GROUP_PASSWORD") or "harun1995").strip()
 DB_PATH = os.getenv("BOT_DB_PATH", "viyana_bot.db")
+TZ = ZoneInfo("Asia/Baku")
 
 MAX_MESSAGE_LENGTH = 2000
 CONTEXT_SIZE = 2
@@ -89,6 +93,10 @@ COOLDOWN_UNTIL = {}
 COOLDOWN_SECONDS = 600
 
 
+def current_day_key() -> str:
+    return datetime.now(TZ).strftime("%Y-%m-%d")
+
+
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -100,6 +108,22 @@ def init_db():
             bot_enabled INTEGER DEFAULT 0,
             awaiting_password INTEGER DEFAULT 0,
             updated_at REAL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS daily_msg_counts (
+            day_key TEXT NOT NULL,
+            chat_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            display_name TEXT NOT NULL,
+            msg_count INTEGER DEFAULT 0,
+            PRIMARY KEY (day_key, chat_id, user_id)
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS daily_report_log (
+            day_key TEXT PRIMARY KEY,
+            sent_at REAL
         )
     """)
     conn.commit()
@@ -159,6 +183,97 @@ def save_chat_state(
     )
     conn.commit()
     conn.close()
+
+
+def increment_user_msg_count(chat_id: int, user_id: int, display_name: str):
+    day_key = current_day_key()
+    clean_name = (display_name or "İstifadəçi").strip()[:60]
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO daily_msg_counts (day_key, chat_id, user_id, display_name, msg_count)
+        VALUES (?, ?, ?, ?, 1)
+        ON CONFLICT(day_key, chat_id, user_id) DO UPDATE SET
+            display_name = excluded.display_name,
+            msg_count = daily_msg_counts.msg_count + 1
+        """,
+        (day_key, chat_id, user_id, clean_name),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_top_20_for_day(chat_id: int, day_key: str) -> list:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT display_name, msg_count
+        FROM daily_msg_counts
+        WHERE day_key = ? AND chat_id = ?
+        ORDER BY msg_count DESC, display_name ASC
+        LIMIT 20
+        """,
+        (day_key, chat_id),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+
+def get_active_group_chats() -> list:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT chat_id, chat_title
+        FROM chat_states
+        WHERE authorized = 1 AND bot_enabled = 1 AND chat_id < 0
+        """
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+
+def was_report_sent(day_key: str) -> bool:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM daily_report_log WHERE day_key = ?", (day_key,))
+    row = cur.fetchone()
+    conn.close()
+    return row is not None
+
+
+def mark_report_sent(day_key: str):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT OR REPLACE INTO daily_report_log (day_key, sent_at) VALUES (?, ?)",
+        (day_key, time.time()),
+    )
+    conn.commit()
+    conn.close()
+
+
+def clear_day_counts(day_key: str):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM daily_msg_counts WHERE day_key = ?", (day_key,))
+    conn.commit()
+    conn.close()
+
+
+def format_top_20_message(chat_id: int, day_key: str, header_title: str) -> str:
+    rows = get_top_20_for_day(chat_id, day_key)
+    if not rows:
+        return f"{header_title}\n\nBu gün hələ mesaj yazılmayıb."
+
+    lines = [header_title, ""]
+    for idx, (name, count) in enumerate(rows, start=1):
+        lines.append(f"{idx}-ci sıra: {name} — {count} mesaj")
+    return "\n".join(lines)
 
 
 def load_api_slots():
@@ -385,6 +500,40 @@ async def translate_text(user_prompt, source_text):
     return None
 
 
+async def daily_noon_report_loop(application):
+    while True:
+        now = datetime.now(TZ)
+        target = now.replace(hour=12, minute=0, second=0, microsecond=0)
+        if now >= target:
+            target = target + timedelta(days=1)
+
+        sleep_seconds = max((target - now).total_seconds(), 1)
+        await asyncio.sleep(sleep_seconds)
+
+        run_time = datetime.now(TZ)
+        report_day_key = run_time.strftime("%Y-%m-%d")
+
+        if was_report_sent(report_day_key):
+            await asyncio.sleep(65)
+            continue
+
+        groups = get_active_group_chats()
+        for chat_id, chat_title in groups:
+            text = format_top_20_message(
+                chat_id=chat_id,
+                day_key=report_day_key,
+                header_title=f"📊 Günlük İlk 20 Sıralama ({report_day_key} — 12:00)",
+            )
+            try:
+                await application.bot.send_message(chat_id=chat_id, text=text)
+            except Exception as error:
+                logger.error("12:00 hesabat gonderilemedi [chat=%s]: %s", chat_id, error)
+
+        clear_day_counts(report_day_key)
+        mark_report_sent(report_day_key)
+        await asyncio.sleep(65)
+
+
 async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
     member_update = update.my_chat_member
     if not member_update:
@@ -439,21 +588,13 @@ async def off_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
-    now = time.time()
-    state = get_chat_state(update.effective_chat.id)
-    if state["bot_enabled"] and state["authorized"]:
-        mode_text = "🟢 Aktiv (bot on)"
-    elif state["awaiting_password"]:
-        mode_text = "🔒 Şifrə gözlənilir"
-    else:
-        mode_text = "🔴 Bağlı (bot off)"
-
-    lines = [f"📊 Slot: {len(API_SLOTS)} | Durum: {mode_text}"]
-    for s in API_SLOTS:
-        wait = int(COOLDOWN_UNTIL.get(s["id"], 0) - now)
-        slot_state = f"⏳ ({wait}s)" if wait > 0 else "✅ Hazır"
-        lines.append(f"• {s['label']} [{s['model']}] -> {slot_state}")
-    await update.message.reply_text("\n".join(lines))
+    day_key = current_day_key()
+    msg_text = format_top_20_message(
+        chat_id=update.effective_chat.id,
+        day_key=day_key,
+        header_title=f"📊 Bugünkü İlk 20 Sıralama ({day_key})",
+    )
+    await update.message.reply_text(msg_text)
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -467,12 +608,6 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Durum: {'🟢 Aktif' if active else '🔴 Kapalı'}\n"
         "Əmrlər: bot on / bot off / /status"
     )
-
-
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message:
-        return
-    await update.message.reply_text("🇹🇷 TR ↔ 🇷🇺 RU ↔ 🇩🇪 DE\nbot on | bot off | /status")
 
 
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -491,7 +626,6 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_title = msg.chat.title or ""
     normalized_cmd = re.sub(r"\s+", " ", source_text.lower()).strip()
 
-    # "bot off" əmri
     if normalized_cmd == "bot off":
         state = get_chat_state(chat_id)
         save_chat_state(
@@ -504,7 +638,6 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("🔴 Bot söndürüldü.")
         return
 
-    # "bot on" əmri -> şifrə istəyir
     if normalized_cmd == "bot on":
         state = get_chat_state(chat_id)
         save_chat_state(
@@ -519,7 +652,6 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     state = get_chat_state(chat_id)
 
-    # Şifrə gözlənilən və ya icazəsiz qrup halı
     if state["awaiting_password"] or not state["authorized"] or not state["bot_enabled"]:
         if source_text == BOT_GROUP_PASSWORD:
             save_chat_state(
@@ -545,6 +677,11 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 LOCK_NOTICE_SENT[chat_id] = now
                 await msg.reply_text("🔒 Şifrə səhvdir və ya daxil edilməyib. Aktiv etmək üçün şifrəni yazın.")
         return
+
+    if msg.from_user:
+        full_name = f"{msg.from_user.first_name or ''} {msg.from_user.last_name or ''}".strip()
+        display_name = full_name or (f"@{msg.from_user.username}" if msg.from_user.username else "İstifadəçi")
+        increment_user_msg_count(chat_id=chat_id, user_id=msg.from_user.id, display_name=display_name)
 
     if not any(ch.isalpha() for ch in source_text):
         return
@@ -588,6 +725,10 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Telegram xetasi: %s", context.error)
 
 
+async def post_init(application):
+    application.create_task(daily_noon_report_loop(application))
+
+
 def main():
     if not TELEGRAM_BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN tapilmadi!")
@@ -595,14 +736,18 @@ def main():
 
     init_db()
     logger.info("Viyana AI baslayir... Slot sayi: %d", len(API_SLOTS))
-    application = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+    application = (
+        ApplicationBuilder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .post_init(post_init)
+        .build()
+    )
 
     application.add_handler(ChatMemberHandler(on_bot_added, ChatMemberHandler.MY_CHAT_MEMBER))
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("on", on_command))
     application.add_handler(CommandHandler("off", off_command))
     application.add_handler(CommandHandler("status", status_command))
-    application.add_handler(CommandHandler("help", help_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_messages))
     application.add_error_handler(error_handler)
 
